@@ -9,11 +9,12 @@ const BOT_TOKEN = (process.env.BOT_TOKEN || '').trim();
 const SOURCE_CHANNEL_ID = (process.env.SOURCE_CHANNEL_ID || '').trim();
 const TARGET_CHANNEL_ID = (process.env.TARGET_CHANNEL_ID || '-1005785317036').trim();
 const BANNER_URL = (process.env.BANNER_URL || '').trim();
+const DEFAULT_CALLER = (process.env.DEFAULT_CALLER || 'kingalfacall').trim().replace(/^@+/, '');
 const PORT = Number(process.env.PORT) || 3000;
 
 const CHECK_INTERVAL_MS = 20 * 1000; // 20 seconds
 const MAX_TOKEN_AGE_MS = 24 * 60 * 60 * 1000; // 24 hours
-const REQUEST_GAP_MS = 250; // Small delay between DexScreener calls
+const REQUEST_GAP_MS = 250; // Small gap between DexScreener calls
 const MAX_CANDIDATES_PER_POST = 5;
 
 if (!BOT_TOKEN) {
@@ -26,13 +27,19 @@ if (!SOURCE_CHANNEL_ID) {
   process.exit(1);
 }
 
+if (SOURCE_CHANNEL_ID === TARGET_CHANNEL_ID) {
+  console.warn(
+    'WARNING: SOURCE_CHANNEL_ID and TARGET_CHANNEL_ID are identical. Alerts will be blocked to keep SOURCE_CHANNEL_ID read-only.'
+  );
+}
+
 // ---------------------------------------------------------------------------
-// Keep-alive Express server (for Render Web Service)
+// Express Health Check Server (Render)
 // ---------------------------------------------------------------------------
 const app = express();
 
 app.get('/', (req, res) => {
-  res.send('Bot is running');
+  res.send('OK');
 });
 
 const server = app.listen(PORT, () => {
@@ -78,8 +85,27 @@ function escapeHtml(value) {
     .replace(/>/g, '&gt;');
 }
 
+function cleanUsername(value) {
+  if (!value || typeof value !== 'string') return '';
+  return value.trim().replace(/^@+/, '');
+}
+
 function normalizeCa(ca) {
   return ca.startsWith('0x') ? ca.toLowerCase() : ca;
+}
+
+/**
+ * Extracts forwarded channel username if present.
+ * Supports both forward_from_chat and Bot API 7+ forward_origin.
+ */
+function getForwardedUsername(msg) {
+  if (msg.forward_from_chat?.username) {
+    return cleanUsername(msg.forward_from_chat.username);
+  }
+  if (msg.forward_origin?.type === 'channel' && msg.forward_origin.chat?.username) {
+    return cleanUsername(msg.forward_origin.chat.username);
+  }
+  return '';
 }
 
 /**
@@ -118,8 +144,7 @@ function extractContractAddresses(text) {
 
 /**
  * Fetches the highest-liquidity pair from DexScreener for a contract address.
- * Returns { symbol, priceUsd, dexUrl, address } or null if unavailable.
- * Throws a special error object on HTTP 429 rate limits so callers can back off.
+ * Throws a rate-limit error object on HTTP 429 so callers can back off cleanly.
  */
 async function fetchBestPair(ca) {
   if (Date.now() < rateLimitUntil) {
@@ -153,9 +178,10 @@ async function fetchBestPair(ca) {
     if (!bestPair) return null;
 
     const fallbackUrl = `https://dexscreener.com/search?q=${encodeURIComponent(ca)}`;
-    const rawUrl = typeof bestPair.url === 'string' && bestPair.url.startsWith('http')
-      ? bestPair.url
-      : fallbackUrl;
+    const rawUrl =
+      typeof bestPair.url === 'string' && bestPair.url.startsWith('http')
+        ? bestPair.url
+        : fallbackUrl;
 
     return {
       symbol: bestPair.baseToken?.symbol || 'TOKEN',
@@ -172,7 +198,9 @@ async function fetchBestPair(ca) {
           ? retryAfterHeader * 1000
           : 15000;
       rateLimitUntil = Date.now() + backoffMs;
-      console.warn(`[DexScreener] Rate limited (429). Backing off for ${Math.ceil(backoffMs / 1000)}s.`);
+      console.warn(
+        `[DexScreener] Rate limited (429). Backing off for ${Math.ceil(backoffMs / 1000)}s.`
+      );
       const rateErr = new Error('RATE_LIMITED');
       rateErr.isRateLimit = true;
       throw rateErr;
@@ -184,28 +212,76 @@ async function fetchBestPair(ca) {
 }
 
 /**
- * Extracts original caller channel username if the post was forwarded.
- * Supports both legacy forward_from_chat and Bot API 7+ forward_origin.
+ * Shared ingestion handler for both read-only source channel posts and private DM forwards.
  */
-function extractCallerUsername(msg) {
-  if (msg.forward_from_chat?.username) {
-    return msg.forward_from_chat.username;
+async function handleIncomingCall(msg, caller, sourceLabel) {
+  try {
+    const content = msg.text || msg.caption || '';
+    const candidates = extractContractAddresses(content);
+    if (candidates.length === 0) return;
+
+    const now = Date.now();
+    const resolvedCaller = cleanUsername(caller) || DEFAULT_CALLER;
+
+    for (const ca of candidates) {
+      const key = normalizeCa(ca);
+
+      // Avoid overwriting an active token within its 24h tracking window
+      const existing = trackedTokens.get(key);
+      if (existing) {
+        if (now - existing.timestamp < MAX_TOKEN_AGE_MS) {
+          console.log(`[Skip] Already tracking $${existing.ticker} (${existing.ca})`);
+          return;
+        }
+        trackedTokens.delete(key);
+      }
+
+      let pair;
+      try {
+        pair = await fetchBestPair(ca);
+      } catch (err) {
+        if (err.isRateLimit) return;
+        pair = null;
+      }
+
+      if (!pair) continue;
+
+      const tokenRecord = {
+        ticker: pair.symbol,
+        ca: pair.address,
+        caller: resolvedCaller,
+        dexUrl: pair.dexUrl,
+        initialPrice: pair.priceUsd,
+        highestMultiplier: 1,
+        timestamp: now,
+      };
+
+      trackedTokens.set(normalizeCa(tokenRecord.ca), tokenRecord);
+      console.log(
+        `[Tracking][${sourceLabel}] $${tokenRecord.ticker} (${tokenRecord.ca}) | Initial: $${tokenRecord.initialPrice} | Caller: @${tokenRecord.caller}`
+      );
+
+      // Track the first valid contract address found in this message
+      return;
+    }
+  } catch (err) {
+    console.error(`[Ingestion error][${sourceLabel}] ${err.message}`);
   }
-  if (msg.forward_origin?.type === 'channel' && msg.forward_origin.chat?.username) {
-    return msg.forward_origin.chat.username;
-  }
-  return null;
 }
 
 /**
- * Sends a multiplier alert to TARGET_CHANNEL_ID.
- * Uses sendPhoto if BANNER_URL is set, with a fallback to sendMessage.
- * Returns true if delivered successfully.
+ * Sends a multiplier alert ONLY to TARGET_CHANNEL_ID (never to SOURCE_CHANNEL_ID).
+ * Attempts sendPhoto with BANNER_URL and falls back to sendMessage on failure.
  */
 async function sendMultiplierAlert(token, multiplier) {
+  if (TARGET_CHANNEL_ID === SOURCE_CHANNEL_ID) {
+    console.error('[Guard] Blocked alert because TARGET_CHANNEL_ID equals SOURCE_CHANNEL_ID.');
+    return false;
+  }
+
   const safeTicker = escapeHtml(token.ticker);
-  const safeCaller = token.caller ? `of @${escapeHtml(token.caller)} ` : '';
-  const caption = `🚀 <b>$${safeTicker}</b> call ${safeCaller}just passed <b>${multiplier}x</b>!`;
+  const safeCaller = escapeHtml(token.caller || DEFAULT_CALLER);
+  const caption = `🚀 <b>$${safeTicker}</b> call of @${safeCaller} just passed <b>${multiplier}x</b>!`;
 
   const buttons = [
     [
@@ -253,65 +329,30 @@ async function sendMultiplierAlert(token, multiplier) {
 }
 
 // ---------------------------------------------------------------------------
-// Source Channel Listener
+// Listeners
 // ---------------------------------------------------------------------------
+
+// 1. Read-only listener for SOURCE_CHANNEL_ID (never posts anything back)
 bot.on('channel_post', async (msg) => {
-  try {
-    if (!msg?.chat || msg.chat.id.toString() !== SOURCE_CHANNEL_ID) {
-      return;
-    }
-
-    const content = msg.text || msg.caption || '';
-    const candidates = extractContractAddresses(content);
-    if (candidates.length === 0) return;
-
-    const caller = extractCallerUsername(msg);
-    const now = Date.now();
-
-    for (const ca of candidates) {
-      const key = normalizeCa(ca);
-
-      // Remove expired record if present so a fresh call can be re-tracked
-      const existing = trackedTokens.get(key);
-      if (existing) {
-        if (now - existing.timestamp < MAX_TOKEN_AGE_MS) {
-          console.log(`[Skip] Already tracking $${existing.ticker} (${existing.ca})`);
-          return;
-        }
-        trackedTokens.delete(key);
-      }
-
-      let pair;
-      try {
-        pair = await fetchBestPair(ca);
-      } catch (err) {
-        if (err.isRateLimit) return;
-        pair = null;
-      }
-
-      if (!pair) continue;
-
-      const tokenRecord = {
-        ticker: pair.symbol,
-        ca: pair.address,
-        caller,
-        dexUrl: pair.dexUrl,
-        initialPrice: pair.priceUsd,
-        highestMultiplier: 1,
-        timestamp: now,
-      };
-
-      trackedTokens.set(normalizeCa(tokenRecord.ca), tokenRecord);
-      console.log(
-        `[Tracking] $${tokenRecord.ticker} (${tokenRecord.ca}) | Initial: $${tokenRecord.initialPrice} | Caller: ${caller ? '@' + caller : 'N/A'}`
-      );
-
-      // Track the first valid contract address found in this post
-      return;
-    }
-  } catch (err) {
-    console.error(`[channel_post error] ${err.message}`);
+  if (!msg?.chat || msg.chat.id.toString() !== SOURCE_CHANNEL_ID) {
+    return;
   }
+
+  const caller =
+    getForwardedUsername(msg) || cleanUsername(msg.chat.username) || DEFAULT_CALLER;
+
+  await handleIncomingCall(msg, caller, 'SOURCE_CHANNEL');
+});
+
+// 2. Private DM listener so you can forward calls from external channels
+bot.on('message', async (msg) => {
+  if (!msg?.chat || msg.chat.type !== 'private') {
+    return;
+  }
+
+  const caller = getForwardedUsername(msg) || DEFAULT_CALLER;
+
+  await handleIncomingCall(msg, caller, 'PRIVATE_DM');
 });
 
 // ---------------------------------------------------------------------------
@@ -328,7 +369,7 @@ const monitorInterval = setInterval(async () => {
     const now = Date.now();
 
     for (const [key, token] of trackedTokens.entries()) {
-      // Prune tokens older than 24 hours
+      // Remove tokens older than 24 hours
       if (now - token.timestamp >= MAX_TOKEN_AGE_MS) {
         trackedTokens.delete(key);
         console.log(`[Expired] Removed $${token.ticker} (${token.ca}) after 24h`);
@@ -340,19 +381,22 @@ const monitorInterval = setInterval(async () => {
         pair = await fetchBestPair(token.ca);
       } catch (err) {
         if (err.isRateLimit) {
-          break; // Exit this cycle and let backoff expire
+          break; // Wait out the rate-limit backoff before retrying
         }
         pair = null;
       }
 
       if (pair) {
-        // Keep metadata fresh in case liquidity migrated or URL updated
         token.ticker = pair.symbol || token.ticker;
         token.dexUrl = pair.dexUrl || token.dexUrl;
 
         const multiplier = Math.floor(pair.priceUsd / token.initialPrice);
 
-        if (Number.isFinite(multiplier) && multiplier >= 2 && multiplier > token.highestMultiplier) {
+        if (
+          Number.isFinite(multiplier) &&
+          multiplier >= 2 &&
+          multiplier > token.highestMultiplier
+        ) {
           console.log(
             `[Alert] $${token.ticker} hit ${multiplier}x (initial: $${token.initialPrice}, current: $${pair.priceUsd})`
           );
@@ -387,5 +431,5 @@ process.on('SIGINT', () => shutdown('SIGINT'));
 process.on('SIGTERM', () => shutdown('SIGTERM'));
 
 console.log(
-  `Bot started | Source: ${SOURCE_CHANNEL_ID} | Target: ${TARGET_CHANNEL_ID} | Banner: ${BANNER_URL ? 'configured' : 'none'}`
+  `Bot started | Source (read-only): ${SOURCE_CHANNEL_ID} | Target: ${TARGET_CHANNEL_ID} | Default Caller: @${DEFAULT_CALLER} | Banner: ${BANNER_URL ? 'configured' : 'none'}`
 );
